@@ -200,7 +200,7 @@ class InputConfig:
         atmosphere_type="ATM_MIDLAT_SUMMER",
         surface_category="multicomponent_surface",
         # terrain_style: str = "flat",
-        terrain_style: str = "dem",
+        terrain_style: str = "flat",
         max_slope: float = 20.0,
         n_cores: int = 1
     ):

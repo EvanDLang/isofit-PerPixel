@@ -1,7 +1,10 @@
 from collections import Counter
+import copy
+import os
 import sys
 import time
 import logging
+import multiprocessing as mp
 import pprint
 from datetime import datetime
 import itertools
@@ -11,9 +14,7 @@ from pathlib import Path
 import numpy as np
 import ray
 
-from isofit.core.common import load_esd
 from isofit.core.forward import ForwardModel
-from isofit.core.fileio import IO
 from isofit.core.geometry import Geometry
 from isofit.inversion.inverse import Inversion
 import isofit.utils.template_construction as tmpl
@@ -26,12 +27,27 @@ from isofit_config import InputConfig, FID
 logging.basicConfig(stream=sys.stdout, level=logging.DEBUG,
                     format="%(asctime)s - %(levelname)s - %(message)s")
 
+# Thread limits for numpy/BLAS inside pool workers, so n_cores processes
+# do not each start their own thread pool and oversubscribe the CPU.
+_WORKER_THREAD_ENV = {
+    'OMP_NUM_THREADS': '1',
+    'OPENBLAS_NUM_THREADS': '1',
+    'MKL_NUM_THREADS': '1',
+    'VECLIB_MAXIMUM_THREADS': '1',
+    'NUMEXPR_NUM_THREADS': '1',
+}
+
+# Per-worker state for the multiprocessing pool, set once per worker by
+# _init_worker.
+_worker_config = None
+_worker_fm = None
+
 
 def oe_inversion(config, fm,
                  rdn_data, loc_data, obs_data,
                  only_converged=True):
     """
-    Band order is implicitely hard-coded:
+    Band order is implicitly hard-coded:
     LOC:
         1 - Longitude
         2 - Latitude
@@ -48,8 +64,6 @@ def oe_inversion(config, fm,
         9 - Cos(i)
         10 - UTC time
     """
-
-
     geom = Geometry(
         loc=loc_data,
         obs=obs_data,
@@ -58,7 +72,8 @@ def oe_inversion(config, fm,
     try:
         x = iv.invert(rdn_data, geom)
     except ValueError:
-        return [-9999. for i in range(fm.nstate)], [-9999. for i in range(fm.nstate)]
+        return ([-9999. for i in range(fm.nstate)],
+                [-9999. for i in range(fm.nstate)])
     S_hat, K, G = iv.calc_posterior(x[-1], geom, rdn_data)
     posterior_uncertainty = np.sqrt(np.diag(S_hat))
 
@@ -68,9 +83,71 @@ def oe_inversion(config, fm,
         return x, posterior_uncertainty
 
 
-@ray.remote
-def ray_oe_inversion(config, fm, rdn_data, loc_data, obs_data):
-    return oe_inversion(config, fm, rdn_data, loc_data, obs_data)
+def _init_worker(config_dict):
+    """
+    Build the config and forward model inside each worker.
+
+    The forward model cannot be pickled, and fork is unsafe on macOS, so
+    each spawned worker rebuilds it. The LUT is already on disk by then,
+    so this only loads it.
+    """
+    global _worker_config, _worker_fm
+    _worker_config = Config(**copy.deepcopy(config_dict))
+    _worker_fm = ForwardModel(_worker_config)
+
+
+def _invert_pixel(args):
+    rdn, loc, obs = args
+    return oe_inversion(_worker_config, _worker_fm, rdn, loc, obs)
+
+
+def build_forward_model(config, n_cores):
+    """Build the forward model (and its LUT) with ray, then shut ray down."""
+    ray.init(num_cpus=n_cores, ignore_reinit_error=True)
+    try:
+        fm = ForwardModel(config)
+    finally:
+        ray.shutdown()
+    return fm
+
+
+def run_inversions(config_dict, rdn_data, loc_data, obs_data, n_cores):
+    """Invert every pixel in a spawned multiprocessing pool."""
+    n_pixels = len(rdn_data)
+    log_every = max(1, n_pixels // 20)
+    logging.info(f"Inverting {n_pixels} pixels on {n_cores} processes")
+
+    # Spawned workers inherit os.environ at start; restore it afterwards
+    # so later ray LUT builds are not limited to one thread.
+    saved_env = {k: os.environ.get(k) for k in _WORKER_THREAD_ENV}
+    os.environ.update(_WORKER_THREAD_ENV)
+    t0 = time.time()
+    results = []
+    try:
+        ctx = mp.get_context('spawn')
+        with ctx.Pool(n_cores, initializer=_init_worker,
+                      initargs=(config_dict,)) as pool:
+            logging.info(f"Workers started in {time.time() - t0:.1f} s")
+            tasks = zip(rdn_data, loc_data, obs_data)
+            for i, res in enumerate(pool.imap(_invert_pixel, tasks), 1):
+                results.append(res)
+                if i % log_every == 0 or i == n_pixels:
+                    elapsed = time.time() - t0
+                    logging.info(f"  {i}/{n_pixels} pixels, "
+                                 f"{elapsed:.1f} s, "
+                                 f"{elapsed / i:.2f} s/pixel")
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    results = np.array(results)
+    return results[:, 0, :], results[:, 1, :]
+
+
+def most_common(values):
+    return Counter(values).most_common(1)[0][0]
 
 
 def parse_date(sensor, gid):
@@ -204,19 +281,14 @@ def main(
         # Sensor and gid: use most common
         # Data arrays: use np.mean
         agg = np.mean
-        most_common_sensor = Counter(batch_sensor).most_common(1)[0][0]
-        most_common_gid = Counter(batch_gid).most_common(1)[0][0]
-        most_common_surface_path = Counter(batch_surface_paths).most_common(1)[0][0]
-        most_common_channelized_noise = Counter(batch_channelized_noise).most_common(1)[0][0]
-        most_common_parametric_noise = Counter(batch_parametric_noise).most_common(1)[0][0]
-        most_common_model_discrepancy = Counter(batch_model_discrepancy).most_common(1)[0][0]
+        most_common_sensor = most_common(batch_sensor)
         batch_wl = np.array(wl[most_common_sensor])
         batch_fwhm = np.array(fwhm[most_common_sensor])
 
         input_config = InputConfig(
             rundir=batch_rundir,
             sensor=most_common_sensor,
-            granule_id=most_common_gid,
+            granule_id=most_common(batch_gid),
             elevation_data=agg(batch_elevation),
             sensor_zenith_data=agg(batch_sensor_zenith),
             sun_zenith_data=agg(batch_sun_zenith),
@@ -226,41 +298,39 @@ def main(
             utc_time=agg(batch_utc_time),
             wl=batch_wl,
             fwhm=batch_fwhm,
-            surface_json_path=most_common_surface_path,
+            surface_json_path=most_common(batch_surface_paths),
             n_cores=n_cores,
-            channelized_uncertainty_file=most_common_channelized_noise,
-            parametric_noise_file=most_common_parametric_noise,
-            model_discrepancy_file=most_common_model_discrepancy,
+            channelized_uncertainty_file=most_common(
+                batch_channelized_noise),
+            parametric_noise_file=most_common(batch_parametric_noise),
+            model_discrepancy_file=most_common(batch_model_discrepancy),
             emulator_base=emulator_base
         )
 
         # Assemble expected ISOFIT input format
-        batch_loc_data = np.zeros((batch_rdn_data.shape[0], 3))
-        batch_obs_data = np.zeros((batch_rdn_data.shape[0], 10))
-        for i in range(len(batch_rdn_data)):
-            batch_loc_data[i, :] = np.stack([
-                batch_longitude[i],
-                batch_latitude[i],
-                batch_elevation[i],
-            ], axis=0)
+        batch_loc_data = np.stack([
+            batch_longitude,
+            batch_latitude,
+            batch_elevation,
+        ], axis=1)
 
-            batch_obs_data[i, :] = np.stack([
-                batch_path_length[i],
-                batch_sensor_azimuth[i],
-                batch_sensor_zenith[i],
-                batch_sun_azimuth[i],
-                batch_sun_zenith[i],
-                batch_solar_phase[i],
-                batch_slope[i],
-                batch_aspect[i],
-                batch_cos_i[i],
-                batch_utc_time[i],
-            ], axis=0)
+        batch_obs_data = np.stack([
+            batch_path_length,
+            batch_sensor_azimuth,
+            batch_sensor_zenith,
+            batch_sun_azimuth,
+            batch_sun_zenith,
+            batch_solar_phase,
+            batch_slope,
+            batch_aspect,
+            batch_cos_i,
+            batch_utc_time,
+        ], axis=1)
 
         # Assume if rdn_factors exist, they are uniform across batch
-        most_common_rdn_factors_file = Counter(batch_rdn_factors).most_common(1)[0][0]
-        if most_common_rdn_factors_file:
-            rdn_factors = np.loadtxt(most_common_rdn_factors_file) 
+        rdn_factors_file = most_common(batch_rdn_factors)
+        if rdn_factors_file:
+            rdn_factors = np.loadtxt(rdn_factors_file)
             assert len(rdn_factors) == len(batch_wl)
         else:
             rdn_factors = np.ones(len(batch_wl))
@@ -275,7 +345,7 @@ def main(
         lut_directory = input_config.rundir / "lut_h2o"
         lut_directory.mkdir(exist_ok=True)
 
-        presolve_config = input_config.build(
+        presolve_dict = input_config.build(
             str(modtran_template_path),
             str(lut_directory),
             presolve=True,
@@ -284,36 +354,23 @@ def main(
             h2o_max=kwargs.get("h2o_max", 5.6),
             h2o_spacing=0.64,
         )
-        dict_str = pprint.pformat(presolve_config, indent=1)
-        logging.debug(dict_str)
+        logging.debug(pprint.pformat(presolve_dict, indent=1))
 
-        presolve_config = Config(presolve_config)
-        logging.info(f"isofit presolve n_cores: {presolve_config.implementation.n_cores}")
-
-        # Instantiate FM (will build lut). Have to rely on isofit ray?
-        logging.info(f"Building presolve LUT")
-        fm = ForwardModel(presolve_config)
+        presolve_config = Config(**copy.deepcopy(presolve_dict))
+        logging.info("Building presolve LUT, n_cores="
+                     f"{presolve_config.implementation.n_cores}")
+        fm = build_forward_model(presolve_config, n_cores)
         statevec = fm.statevec
 
-        # Parallelize pixel loop via Ray shared memory
-        print("Running presolve")
-        fm_ref = ray.put(fm)
-        futures = [
-            ray_oe_inversion.remote(
-                presolve_config,
-                fm_ref,
-                batch_rdn_data[i],
-                batch_loc_data[i],
-                batch_obs_data[i]
-            )
-            for i in range(len(batch_rdn_data))
-        ]
-        batch_results = np.array(ray.get(futures))
-        batch_state = batch_results[:, 0, :]
-        batch_unc = batch_results[:, 1, :]
+        logging.info("Running presolve")
+        batch_state, _ = run_inversions(
+            presolve_dict,
+            batch_rdn_data, batch_loc_data, batch_obs_data,
+            n_cores
+        )
 
         # Handle the presolve results
-        h2o_idx = [i for i, val in enumerate(statevec) if val == 'H2OSTR'][0]
+        h2o_idx = statevec.index('H2OSTR')
         h2o_est = batch_state[:, h2o_idx]
         p05 = np.percentile(h2o_est[h2o_est > kwargs.get("h2o_min", 0.2)], 2)
         p95 = np.percentile(h2o_est[h2o_est < kwargs.get("h2o_max", 5.6)], 98)
@@ -331,44 +388,35 @@ def main(
         lut_directory = input_config.rundir / "lut_full"
         lut_directory.mkdir(exist_ok=True)
 
-        main_config = input_config.build(
+        main_kwargs = {
+            **kwargs,
+            "h2o_min": h2o_min,
+            "h2o_max": h2o_max,
+            "h2o_spacing": h2o_spacing,
+            "aerosol_min": kwargs.get("aerosol_min", 0.05),
+            "aerosol_max": kwargs.get("aerosol_max", 0.5),
+        }
+        main_dict = input_config.build(
             str(modtran_template_path),
             str(lut_directory),
             presolve=False,
             retrieve_co2=False,
-            h2o_min=kwargs.get("h2o_min", 0.2),
-            h2o_max=kwargs.get("h2o_max", 5.6),
-            h2o_spacing=h2o_spacing,
-            aerosol_min=kwargs.get("aerosol_min", 0.05),
-            aerosol_max=kwargs.get("aerosol_max", 0.5),
-            **kwargs
+            **main_kwargs
         )
-        dict_str = pprint.pformat(main_config, indent=1)
-        logging.debug(dict_str)
+        logging.debug(pprint.pformat(main_dict, indent=1))
 
-        main_config = Config(main_config)
-        print(main_config.forward_model.atmosphere.emulator_file)
-        logging.info(f"isofit main solve n_cores: {main_config.implementation.n_cores}")
-        logging.info(f"Building main solve LUT — n_cores={n_cores}")
-        fm = ForwardModel(main_config)
+        main_config = Config(**copy.deepcopy(main_dict))
+        logging.info("Building main solve LUT, n_cores="
+                     f"{main_config.implementation.n_cores}")
+        fm = build_forward_model(main_config, n_cores)
         statevec = fm.statevec
 
-        print("Running main solve")
-        fm_ref = ray.put(fm)
-        futures = [
-            ray_oe_inversion.remote(
-                main_config, 
-                fm_ref,
-                batch_rdn_data[i],
-                batch_loc_data[i],
-                batch_obs_data[i]
-            )
-            for i in range(len(batch_rdn_data))
-        ]
-        results = ray.get(futures)
-        batch_results = np.array(ray.get(futures))
-        batch_state = batch_results[:, 0, :]
-        batch_unc = batch_results[:, 1, :]
+        logging.info("Running main solve")
+        batch_state, batch_unc = run_inversions(
+            main_dict,
+            batch_rdn_data, batch_loc_data, batch_obs_data,
+            n_cores
+        )
 
         state_names[batch] = statevec
         states[batch] = batch_state
@@ -390,12 +438,12 @@ def main(
                 [float(v) for v in unc],
             )
 
-    end_time = time.time()
-    logging.info(f"Batch completed in {round(end_time - start_time, 2)} seconds")
+    runtime = round(time.time() - start_time, 2)
+    logging.info(f"Batch completed in {runtime} seconds")
 
     return {
         'statevec': list(output.statevec),
         'solution': list(output.solution),
         'uncertainty': list(output.uncertainty),
-        'runtime_seconds': round(end_time - start_time, 2)
+        'runtime_seconds': runtime
     }
