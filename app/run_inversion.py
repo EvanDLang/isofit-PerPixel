@@ -92,7 +92,7 @@ def _init_worker(config_dict):
     so this only loads it.
     """
     global _worker_config, _worker_fm
-    _worker_config = Config(**copy.deepcopy(config_dict))
+    _worker_config = Config(copy.deepcopy(config_dict))
     _worker_fm = ForwardModel(_worker_config)
 
 
@@ -356,7 +356,7 @@ def main(
         )
         logging.debug(pprint.pformat(presolve_dict, indent=1))
 
-        presolve_config = Config(**copy.deepcopy(presolve_dict))
+        presolve_config = Config(copy.deepcopy(presolve_dict))
         logging.info("Building presolve LUT, n_cores="
                      f"{presolve_config.implementation.n_cores}")
         fm = build_forward_model(presolve_config, n_cores)
@@ -405,7 +405,7 @@ def main(
         )
         logging.debug(pprint.pformat(main_dict, indent=1))
 
-        main_config = Config(**copy.deepcopy(main_dict))
+        main_config = Config(copy.deepcopy(main_dict))
         logging.info("Building main solve LUT, n_cores="
                      f"{main_config.implementation.n_cores}")
         fm = build_forward_model(main_config, n_cores)
