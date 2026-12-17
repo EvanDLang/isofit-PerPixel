@@ -11,7 +11,9 @@ RUN apt-get update && \
 
 # install isofit from source from dev
 WORKDIR /root
-RUN git clone --branch v4.0.0-beta https://github.com/isofit/isofit.git
+ARG ISOFIT_VERSION=v4.2.0
+RUN git clone --depth 1 --branch ${ISOFIT_VERSION} \
+        https://github.com/isofit/isofit.git \
 
 WORKDIR /root/isofit
 
