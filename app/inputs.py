@@ -11,7 +11,7 @@ REGION = os.environ.get("AWS_REGION", "us-west-2")
 # Optional ISOFIT input files live in two places, split by what they depend on:
 #
 #   <ISOFIT_INPUTS_URI>/sensors/<sensor_name>/<sensor_date>/   instrument calibration
-#       rdn_factors.txt, channelized_noise.txt, noise.txt
+#       rdn_factors.txt, channelized_noise.txt, noise.txt, model_discrepancy.txt
 #   <ISOFIT_INPUTS_URI>/campaigns/<campaign_name>/             scene / surface prior
 #       surface.json (+ any files it references by relative path)
 #
@@ -26,6 +26,7 @@ SENSOR_FILES = {
     "rdn_factors.txt":        "rdn_factors",
     "channelized_noise.txt":  "channelized_noise",
     "noise.txt":              "noise",
+    "model_discrepancy.txt":  "model_discrepancy",
 }
 # file name in the campaign prefix → key used by run_inversion
 CAMPAIGN_FILES = {
@@ -55,7 +56,7 @@ def _download_prefix(bucket: str, prefix: str, dest: Path) -> list:
 def fetch_calibration_inputs(campaign_name: str, sensor_name: str, sensor_date: str, dest: Path) -> dict:
     """
     Download the sensor-calibration and campaign input prefixes into dest/sensor and dest/campaign.
-    Returns { "surface", "channelized_noise", "rdn_factors", "noise" } → local path, or "" if absent.
+    Returns { "surface", "channelized_noise", "rdn_factors", "noise", "model_discrepancy" } → local path, or "" if absent.
     """
     bucket, _, root = INPUTS_URI.removeprefix("s3://").partition("/")
     root = root.strip("/")

@@ -25,7 +25,8 @@ s3://vswir-plants-config/isofit-inputs/          ← ISOFIT_INPUTS_URI
 ├── sensors/<sensor_name>/<sensor_date>/
 │   ├── rdn_factors.txt          radiance correction, one value per band
 │   ├── channelized_noise.txt    channelized uncertainty
-│   └── noise.txt                instrument noise model (overrides NOISE_PATH)
+│   ├── noise.txt                instrument noise model (overrides NOISE_PATH)
+│   └── model_discrepancy.txt    model discrepancy covariance
 └── campaigns/<campaign_name>/
     ├── surface.json             surface prior config
     └── …                        any files surface.json references by relative path

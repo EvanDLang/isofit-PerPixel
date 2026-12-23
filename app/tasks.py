@@ -32,7 +32,8 @@ def run_inversion(
 ) -> dict:
     """
     inputs: per-calibration file paths from inputs.fetch_calibration_inputs —
-    "surface", "channelized_noise", "rdn_factors", "noise"; "" means use the default.
+    "surface", "channelized_noise", "rdn_factors", "noise", "model_discrepancy";
+    "" means use the default.
     """
     try:
         isofit_sensor = SENSOR_KEY_MAP.get(sensor_name)
@@ -78,6 +79,9 @@ def run_inversion(
             # same files for every pixel — a job is one calibration
             surface_file_paths=      InversionData([inputs["surface"]           for _ in pixels]),
             channelized_noise_paths= InversionData([inputs["channelized_noise"] for _ in pixels]),
+            # instrument noise model: noise.txt in the sensor prefix; else noise_path below
+            parametric_noise_paths=  InversionData([inputs.get("noise", "")       for _ in pixels]),
+            model_discrepancy_paths= InversionData([inputs.get("model_discrepancy", "") for _ in pixels]),
             rdn_factors_paths=       InversionData([inputs["rdn_factors"]       for _ in pixels]),
             # acquisition time from the granule record, not parsed from the granule id
             acquisition_dt=[datetime.combine(p["acquisition_date"], p["acquisition_start_time"]) for p in pixels],
@@ -91,9 +95,9 @@ def run_inversion(
             delete_all_files=True,
             # slim image: sRTMnet .h5 on the S3 mount; unset → the emulator bundled in the image
             emulator_base=os.environ.get("SRTMNET_FILE") or None,
-            # instrument noise model: noise.txt in the sensor prefix, else NOISE_PATH
+            # fallback noise model when the sensor prefix has no noise.txt
             # (local path or s3:// URI); neither → SNR 500
-            noise_path=inputs.get("noise") or os.environ.get("NOISE_PATH") or None,
+            noise_path=os.environ.get("NOISE_PATH") or None,
         )
 
         return {"status": "success", "result": result}
