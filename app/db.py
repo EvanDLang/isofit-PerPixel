@@ -19,6 +19,13 @@ DB_USER = secret["username"]
 DB_PASS = secret["password"]
 DB_NAME = "vswirplants"
 
+# Schema the input pixels and their calibration are read from (set by the pixel
+# selection lambda). Staging views cover pixels whose ingestion batch is not yet
+# promoted. Output always goes to vswir_plants_staging.output_pixel_rfl.
+DB_SCHEMA = os.environ.get("DB_SCHEMA", "vswir_plants")
+if DB_SCHEMA not in ("vswir_plants", "vswir_plants_staging"):
+    raise ValueError(f"invalid DB_SCHEMA {DB_SCHEMA!r}")
+
 
 @contextmanager
 def get_connection():
@@ -48,7 +55,7 @@ def fetch_pixels(pixel_ids: list) -> list:
     with get_connection() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                "SELECT * FROM vswir_plants.extracted_spectra_view WHERE pixel_id = ANY(%s)",
+                f"SELECT * FROM {DB_SCHEMA}.extracted_spectra_view WHERE pixel_id = ANY(%s)",
                 (pixel_ids,)
             )
             return cur.fetchall()
@@ -58,9 +65,9 @@ def fetch_sensor_metadata(campaign_name: str, sensor_name: str, sensor_date: str
     with get_connection() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                """
+                f"""
                 SELECT wavelength_center, fwhm
-                FROM vswir_plants.extracted_metadata_view
+                FROM {DB_SCHEMA}.extracted_metadata_view
                 WHERE campaign_name = %s AND sensor_name = %s AND sensor_date = %s
                 """,
                 (campaign_name, sensor_name, sensor_date)
@@ -90,25 +97,29 @@ def save_results(job_id: str, pixel_ids: list, result: dict):
     # result is {"status": "success", "result": {"statevec": ..., "solution": ..., "runtime_seconds": ...}}
     # pixel_ids must be in the same order as the pixels passed to the inversion.
     # Keep only the surface reflectance states (RFL_*) — the rest of the state
-    # vector (H2OSTR, AOT550, aerosol fractions, …) varies with the LUT setup
+    # vector (H2OSTR, AOT550, aerosol fractions, …) varies with the LUT setup.
+    # uncertainty is the posterior std dev per state, aligned with statevec.
     inner = result.get("result", result)
     rows = []
     for i, pixel_id in enumerate(pixel_ids):
         names = inner["statevec"][i]
-        rfl = [float(v) for n, v in zip(names, inner["solution"][i]) if n.startswith("RFL_")]
-        if not rfl:
+        keep = [j for j, n in enumerate(names) if n.startswith("RFL_")]
+        if not keep:
             raise ValueError(f"no RFL_ states in the solution for pixel {pixel_id}: {names}")
-        rows.append((pixel_id, job_id, rfl))
+        rfl = [float(inner["solution"][i][j]) for j in keep]
+        unc = [float(inner["uncertainty"][i][j]) for j in keep]
+        rows.append((pixel_id, job_id, rfl, unc))
     with get_connection() as conn:
         with conn.cursor() as cur:
-            logger.info(f"Inserting {len(rows)} rows, pixel_ids={[r[0] for r in rows]}, reflectance_len={len(rows[0][1]) if rows else 0}")
+            logger.info(f"Inserting {len(rows)} rows, pixel_ids={[r[0] for r in rows]}, reflectance_len={len(rows[0][2]) if rows else 0}")
             psycopg2.extras.execute_values(
                 cur,
                 """
-                INSERT INTO vswir_plants_staging.output_pixel_rfl (pixel_id, job_id, reflectance)
+                INSERT INTO vswir_plants_staging.output_pixel_rfl (pixel_id, job_id, reflectance, uncertainty_ref)
                 VALUES %s
                 ON CONFLICT (pixel_id, job_id) DO UPDATE
-                    SET reflectance = EXCLUDED.reflectance
+                    SET reflectance     = EXCLUDED.reflectance,
+                        uncertainty_ref = EXCLUDED.uncertainty_ref
                 """,
                 rows
             )
