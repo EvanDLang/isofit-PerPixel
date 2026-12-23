@@ -21,7 +21,7 @@ import isofit.utils.template_construction as tmpl
 from isofit.configs import Config
 
 from models import InversionData, OutputData, enforce_annotations
-from isofit_config import InputConfig, FID
+from isofit_config import InputConfig, FID, sensor_name_to_dt
 
 
 logging.basicConfig(stream=sys.stdout, level=logging.DEBUG,
@@ -151,7 +151,7 @@ def most_common(values):
 
 
 def parse_date(sensor, gid):
-    dt, _ = tmpl.sensor_name_to_dt(
+    dt, _ = sensor_name_to_dt(
         sensor,
         FID(sensor)(gid)
     )
